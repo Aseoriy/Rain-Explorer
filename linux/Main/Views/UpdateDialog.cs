@@ -9,8 +9,9 @@ namespace RainExplorer.Views;
 
 /// <summary>
 /// "Update available" dialog, ported from the Windows build. What the main button does depends on how Rain
-/// was installed: an AppImage is replaced in place and restarted, a .deb is downloaded and opened with the
-/// system's package installer, and other installs open the release page.
+/// was installed: an AppImage is replaced in place and restarted; an install.sh (tarball) install is unpacked,
+/// swapped in after Rain exits and restarted; a .deb is installed through polkit (or, without it, opened with
+/// the system's package installer); other copies open the release page.
 /// </summary>
 public sealed class UpdateDialog : DialogWindow
 {
@@ -22,6 +23,7 @@ public sealed class UpdateDialog : DialogWindow
     private readonly Button _skip;
     private readonly Button _later;
     private CancellationTokenSource? _cts;
+    private bool _installing;   // apt is running: the dialog can't be closed or cancelled
 
     private UpdateDialog(UpdateInfo info) : base("Update available", "download", width: 500)
     {
@@ -61,7 +63,8 @@ public sealed class UpdateDialog : DialogWindow
         _status = Message(_kind switch
         {
             InstallKind.AppImage => "Rain will replace this AppImage and restart.",
-            InstallKind.Deb => "Rain will download the .deb package and open it with your software installer.",
+            InstallKind.UserInstall => "Rain will download the update, install it and restart.",
+            InstallKind.Deb => "Rain will download the update and ask for your password to install it, then restart.",
             _ => "This copy of Rain can't update itself. The release page will open so you can download it.",
         }, "TextMuted", top: 12);
         body.Children.Add(_progress);
@@ -81,11 +84,15 @@ public sealed class UpdateDialog : DialogWindow
         });
         _primary = AddButton(_kind switch
         {
-            InstallKind.AppImage => "Update and restart",
-            InstallKind.Deb => "Download and install",
+            InstallKind.AppImage or InstallKind.UserInstall => "Update and restart",
+            InstallKind.Deb => "Install and restart",
             _ => "Open release page",
         }, () => _ = Run(), DialogButtonKind.Primary, isDefault: true);
-        Closing += (_, _) => _cts?.Cancel();
+        Closing += (_, e) =>
+        {
+            if (_installing) e.Cancel = true;
+            else _cts?.Cancel();
+        };
     }
 
     public static Task ShowFor(UpdateInfo info, Window? owner) => new UpdateDialog(info).ShowFor<object>(owner);
@@ -100,15 +107,19 @@ public sealed class UpdateDialog : DialogWindow
         }
 
         string? appImage = Environment.GetEnvironmentVariable("APPIMAGE");
-        string directory = _kind == InstallKind.AppImage && appImage is not null
-            ? Path.GetDirectoryName(appImage) ?? XdgDirs.Downloads
-            : XdgDirs.Downloads;
+        string directory = _kind switch
+        {
+            InstallKind.AppImage when appImage is not null => Path.GetDirectoryName(appImage) ?? XdgDirs.Downloads,
+            InstallKind.UserInstall => Path.Combine(XdgDirs.CacheHome, "rain-explorer", "updates"),
+            _ => XdgDirs.Downloads,
+        };
 
         _cts = new CancellationTokenSource();
         _primary.IsEnabled = false;
         _skip.IsEnabled = false;
         _later.Content = "Cancel";
         _progress.IsVisible = true;
+        _progress.IsIndeterminate = false;
         _progress.Value = 0;
         _status.Text = "Downloading…";
         var progress = new Progress<double>(v => _progress.Value = v);
@@ -121,22 +132,79 @@ public sealed class UpdateDialog : DialogWindow
             return;
         }
 
-        if (_kind == InstallKind.AppImage && appImage is not null)
+        switch (_kind)
         {
-            if (UpdateService.ReplaceAppImage(file, appImage) is { } error)
-            {
-                try { File.Delete(file); } catch { }
-                Failed($"Couldn't replace the AppImage: {error}");
+            case InstallKind.AppImage when appImage is not null:
+                if (UpdateService.ReplaceAppImage(file, appImage) is { } error)
+                {
+                    try { File.Delete(file); } catch { }
+                    Failed($"Couldn't replace the AppImage: {error}");
+                    return;
+                }
+                Restart(relaunch: appImage);
                 return;
-            }
-            _status.Text = "Updated. Restarting…";
-            App.RelaunchOnExit = appImage;
-            if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
-                desktop.Shutdown();
+
+            case InstallKind.UserInstall:
+                await InstallTarball(file);
+                return;
+
+            case InstallKind.Deb:
+                await InstallDeb(file);
+                return;
+
+            default:
+                Failed("This copy of Rain can't install updates itself.");
+                return;
+        }
+    }
+
+    private async Task InstallTarball(string file)
+    {
+        _status.Text = "Unpacking…";
+        _progress.IsIndeterminate = true;
+        StagedUpdate? staged;
+        string? error;
+        try
+        {
+            (staged, error) = await UpdateService.StageUserInstallAsync(file, XdgDirs.DataHome, _cts!.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        if (staged is null)
+        {
+            Failed(error ?? "Couldn't unpack the update. Nothing was changed.");
+            return;
+        }
+        // The swap itself happens after exit, so no file of this running copy is replaced under it.
+        App.PendingUserInstall = staged;
+        Restart(relaunch: null);
+    }
+
+    private async Task InstallDeb(string file)
+    {
+        _installing = true;
+        _later.IsEnabled = false;
+        _progress.IsIndeterminate = true;
+        _status.Text = "Waiting for your password, then installing…";
+        var (installed, error) = await UpdateService.InstallDebAsync(file);
+        _installing = false;
+        _later.IsEnabled = true;
+
+        if (installed)
+        {
+            try { File.Delete(file); } catch { }
+            Restart(relaunch: Path.Combine(AppContext.BaseDirectory, "RainExplorer"));
+            return;
+        }
+        if (error is not null)
+        {
+            Failed($"The install didn't finish: {error}. You can also run: sudo apt install \"{file}\"");
             return;
         }
 
-        // .deb: the desktop's package installer asks for permission and installs it.
+        // No pkexec/apt-get, or the password prompt was closed: hand the package to the software installer.
         try
         {
             ProcessLauncher.OpenDefault(file);
@@ -152,10 +220,19 @@ public sealed class UpdateDialog : DialogWindow
         _later.Content = "Close";
     }
 
+    private void Restart(string? relaunch)
+    {
+        _status.Text = "Updated. Restarting…";
+        if (relaunch is not null) App.RelaunchOnExit = relaunch;
+        if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+            desktop.Shutdown();
+    }
+
     private void Failed(string message)
     {
         _status.Text = $"⚠️ {message}";
         _progress.IsVisible = false;
+        _progress.IsIndeterminate = false;
         _primary.IsEnabled = true;
         _skip.IsEnabled = true;
         _later.Content = "Later";

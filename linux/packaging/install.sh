@@ -17,6 +17,17 @@ DESKTOP_FILE="$DATA/applications/rain-explorer.desktop"
 ICON_ROOT="$DATA/icons/hicolor"
 REVEAL_SERVICE="$DATA/dbus-1/services/org.freedesktop.FileManager1.service"
 
+# Stop only the Rain that runs from this install (not other copies, e.g. an AppImage or a test build).
+stop_rain() {
+    local proc exe
+    for proc in /proc/[0-9]*; do
+        exe="$(readlink "$proc/exe" 2>/dev/null)" || continue
+        if [[ "$exe" == "$APP_DIR/RainExplorer" || "$exe" == "$APP_DIR/RainExplorer (deleted)" ]]; then
+            kill "${proc#/proc/}" 2>/dev/null || true
+        fi
+    done
+}
+
 refresh_caches() {
     command -v update-desktop-database >/dev/null && update-desktop-database "$DATA/applications" 2>/dev/null || true
     command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$ICON_ROOT" 2>/dev/null || true
@@ -24,7 +35,7 @@ refresh_caches() {
 }
 
 if [[ "${1:-}" == "--uninstall" ]]; then
-    pkill -x RainExplorer 2>/dev/null || true
+    stop_rain
     rm -rf "$APP_DIR"
     rm -f "$BIN_DIR/rain-explorer" "$DESKTOP_FILE"
     if [[ -f "$REVEAL_SERVICE" && ! -L "$REVEAL_SERVICE" ]] &&
@@ -46,10 +57,16 @@ else
 fi
 
 echo "Installing Rain Explorer to $APP_DIR…"
-pkill -x RainExplorer 2>/dev/null || true
+mkdir -p "$DATA" "$BIN_DIR" "$DATA/applications"
+# Copy next to the install first, so a failed copy leaves the current install untouched.
+NEW_DIR="$DATA/.rain-explorer-new-$$"
+trap 'rm -rf "$NEW_DIR"' EXIT
+rm -rf "$NEW_DIR"
+mkdir -p "$NEW_DIR"
+cp -r "$SRC_APP/." "$NEW_DIR/"
+stop_rain
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR" "$BIN_DIR" "$DATA/applications"
-cp -r "$SRC_APP/." "$APP_DIR/"
+mv -T "$NEW_DIR" "$APP_DIR"
 ln -sf "$APP_DIR/RainExplorer" "$BIN_DIR/rain-explorer"
 
 for icon in "$SRC_PKG"/icons/rain-explorer-*.png; do

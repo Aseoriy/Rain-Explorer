@@ -67,7 +67,17 @@ public partial class App : Application
                 SettingsStore.Instance.Flush();
                 // After an AppImage update: start the new file once this instance has released the
                 // single-instance socket, so the new process doesn't just forward to us.
-                if (RelaunchOnExit is { } relaunch)
+                if (PendingUserInstall is { } staged)
+                {
+                    try
+                    {
+                        UpdateService.StartUserInstall(staged, Environment.ProcessId, UpdateService.UserInstallDirectory,
+                            XdgDirs.DataHome, Path.Combine(XdgDirs.Home, ".local", "bin"),
+                            Path.Combine(XdgDirs.CacheHome, "rain-explorer", "update.log"));
+                    }
+                    catch { }
+                }
+                else if (RelaunchOnExit is { } relaunch)
                 {
                     try { UpdateService.Relaunch(relaunch); } catch { }
                 }
@@ -83,6 +93,8 @@ public partial class App : Application
                 updated.Opened += (_, _) =>
                     DispatcherTimer.RunOnce(updated.ShowWhatsNew, TimeSpan.FromMilliseconds(700));
             }
+            if (UpdateService.CurrentInstallKind == InstallKind.UserInstall)
+                _ = Task.Run(() => UpdateService.CleanupStaleUpdates(XdgDirs.DataHome));
             if (settings.AutoUpdate)
                 desktop.MainWindow.Opened += (_, _) => _ = CheckForUpdatesOnStartupAsync();
             // Reopen the pop-out activity window if it was open when Rain closed.
@@ -99,8 +111,11 @@ public partial class App : Application
         base.OnFrameworkInitializationCompleted();
     }
 
-    /// <summary>Set by the update dialog: the AppImage to start after this instance exits.</summary>
+    /// <summary>Set by the update dialog: the AppImage (or updated .deb build) to start after this instance exits.</summary>
     public static string? RelaunchOnExit { get; set; }
+
+    /// <summary>Set by the update dialog: a tarball update to swap in (and restart) once this instance has exited.</summary>
+    public static StagedUpdate? PendingUserInstall { get; set; }
 
     /// <summary>Start Rain again once this instance has exited (after restoring a backup).</summary>
     public static bool RestartOnExit { get; set; }

@@ -2,7 +2,7 @@
 
 Rain Explorer is a file manager for **Windows and Linux**, built with C# and .NET 10. It puts tabs, split panes, Quick Access, previews, Git and file operations into one workspace, with the same glass look and themes on both platforms.
 
-The Windows app uses WPF. The Linux app uses Avalonia and follows Linux desktop conventions for the trash, app launching, icons and removable drives. Both are on **version 2.0.0**.
+The Windows app uses WPF. The Linux app uses Avalonia and follows Linux desktop conventions for the trash, app launching, icons and removable drives. Both are on **version 2.0.1**.
 
 ![Rain Explorer](https://raw.githubusercontent.com/Aseoriy/Rain-Explorer/master/Preview.png)
 
@@ -49,7 +49,7 @@ Get the latest release from the [Releases page](https://github.com/Aseoriy/Rain-
 
 ### Windows
 
-Download `RainExplorer-Setup-2.0.0.exe` and run it. The installer is per-user, doesn't need administrator access, and includes the .NET runtime. It isn't code-signed yet, so SmartScreen may warn you; choose **More info → Run anyway**.
+Download `RainExplorer-Setup-2.0.1.exe` and run it. The installer is per-user, doesn't need administrator access, and includes the .NET runtime. It isn't code-signed yet, so SmartScreen may warn you; choose **More info → Run anyway**.
 
 Requires Windows 10 version 1809 or newer, x64.
 
@@ -66,8 +66,8 @@ Linux packages are **x64 / amd64** and bundle the .NET runtime. Pick one:
 **AppImage**
 
 ```bash
-chmod +x rain-explorer-2.0.0-linux-x64.AppImage
-./rain-explorer-2.0.0-linux-x64.AppImage
+chmod +x rain-explorer-2.0.1-linux-x64.AppImage
+./rain-explorer-2.0.1-linux-x64.AppImage
 ```
 
 If your system can't mount AppImages through FUSE, add `--appimage-extract-and-run`.
@@ -75,7 +75,7 @@ If your system can't mount AppImages through FUSE, add `--appimage-extract-and-r
 **Debian / Ubuntu**
 
 ```bash
-sudo apt install ./rain-explorer_2.0.0_amd64.deb
+sudo apt install ./rain-explorer_2.0.1_amd64.deb
 ```
 
 Remove it with `sudo apt remove rain-explorer`. Your settings are kept.
@@ -83,8 +83,8 @@ Remove it with `sudo apt remove rain-explorer`. Your settings are kept.
 **Per-user / portable**
 
 ```bash
-tar -xzf rain-explorer-2.0.0-linux-x64.tar.gz
-cd rain-explorer-2.0.0-linux-x64
+tar -xzf rain-explorer-2.0.1-linux-x64.tar.gz
+cd rain-explorer-2.0.1-linux-x64
 ./install.sh
 ```
 
@@ -95,7 +95,7 @@ This installs to `~/.local/share/rain-explorer`, adds `rain-explorer` to `~/.loc
 Download the matching `.sha256` file next to your package, then:
 
 ```bash
-sha256sum --ignore-missing -c rain-explorer-2.0.0-linux-x64.sha256
+sha256sum --ignore-missing -c rain-explorer-2.0.1-linux-x64.sha256
 ```
 
 **Optional helpers** — `poppler-utils` (PDF preview), `gvfs-backends` (network locations), `git` (Git tools) and `ffmpeg` (video thumbnails). Rain works without them; those features just stay off.

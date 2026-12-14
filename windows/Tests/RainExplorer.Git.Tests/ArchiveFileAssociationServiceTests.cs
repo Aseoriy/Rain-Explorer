@@ -251,35 +251,35 @@ public sealed class ArchiveFileAssociationServiceTests
     }
 
     [Fact]
-    public void ProductVersionSurfacesAreTwoDotZero()
+    public void ProductVersionSurfacesAreTwoDotZeroDotOne()
     {
         string root = FindRepositoryRoot();
         Assert.Contains(
-            "<Version>2.0.0</Version>",
+            "<Version>2.0.1</Version>",
             File.ReadAllText(Path.Combine(root, "Main", "RainExplorer.csproj")),
             StringComparison.Ordinal);
         Assert.Contains(
-            "<AssemblyVersion>2.0.0.0</AssemblyVersion>",
+            "<AssemblyVersion>2.0.1.0</AssemblyVersion>",
             File.ReadAllText(Path.Combine(root, "Main", "RainExplorer.csproj")),
             StringComparison.Ordinal);
         Assert.Contains(
-            "<FileVersion>2.0.0.0</FileVersion>",
+            "<FileVersion>2.0.1.0</FileVersion>",
             File.ReadAllText(Path.Combine(root, "Main", "RainExplorer.csproj")),
             StringComparison.Ordinal);
         Assert.Contains(
-            "assemblyIdentity version=\"2.0.0.0\"",
+            "assemblyIdentity version=\"2.0.1.0\"",
             File.ReadAllText(Path.Combine(root, "Main", "app.manifest")),
             StringComparison.Ordinal);
         Assert.Contains(
-            "#define MyAppVersion \"2.0.0\"",
+            "#define MyAppVersion \"2.0.1\"",
             File.ReadAllText(Path.Combine(root, "Installer", "RainExplorer.iss")),
             StringComparison.Ordinal);
         Assert.Contains(
-            "v is null ? \"v2.0.0\"",
+            "v is null ? \"v2.0.1\"",
             File.ReadAllText(Path.Combine(root, "Main", "Controls", "SettingsView.xaml.cs")),
             StringComparison.Ordinal);
         Assert.Contains(
-            "v is null ? \"2.0.0\"",
+            "v is null ? \"2.0.1\"",
             File.ReadAllText(Path.Combine(root, "Main", "Services", "UpdateService.cs")),
             StringComparison.Ordinal);
     }

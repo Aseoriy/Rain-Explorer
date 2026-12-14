@@ -162,6 +162,7 @@ public sealed class ParityServicesTests
              {"name":"RainExplorer-Setup-2.0.0.exe","browser_download_url":"https://github.com/Aseoriy/Rain-Explorer/releases/download/2.0.0/RainExplorer-Setup-2.0.0.exe"},
              {"name":"rain-explorer-2.0.0-linux-x64.AppImage","browser_download_url":"https://github.com/Aseoriy/Rain-Explorer/releases/download/2.0.0/rain-explorer-2.0.0-linux-x64.AppImage"},
              {"name":"rain-explorer_2.0.0_amd64.deb","browser_download_url":"https://github.com/Aseoriy/Rain-Explorer/releases/download/2.0.0/rain-explorer_2.0.0_amd64.deb"},
+             {"name":"rain-explorer-2.0.0-linux-x64.tar.gz","browser_download_url":"https://github.com/Aseoriy/Rain-Explorer/releases/download/2.0.0/rain-explorer-2.0.0-linux-x64.tar.gz"},
              {"name":"rain-explorer-2.0.0-linux-x64.sha256","browser_download_url":"https://github.com/Aseoriy/Rain-Explorer/releases/download/2.0.0/rain-explorer-2.0.0-linux-x64.sha256"}]},
           {"tag_name":"2.0.0-beta-3","prerelease":true,"draft":false,"body":"Beta","html_url":"h",
            "assets":[{"name":"rain-explorer-2.0.0-beta-3-linux-x64.AppImage","browser_download_url":"https://github.com/Aseoriy/Rain-Explorer/releases/download/2.0.0-beta-3/rain-explorer-2.0.0-beta-3-linux-x64.AppImage"}]},
@@ -227,6 +228,18 @@ public sealed class ParityServicesTests
     }
 
     [Fact]
+    public void TarballInstallsGetTheTarball()
+    {
+        var info = UpdateService.PickUpdate(Releases, "2.0.0-beta-2", includeBeta: false, InstallKind.UserInstall, "x64", "amd64");
+        Assert.NotNull(info);
+        Assert.Equal("rain-explorer-2.0.0-linux-x64.tar.gz", info.AssetName);
+        Assert.EndsWith("/2.0.0/rain-explorer-2.0.0-linux-x64.tar.gz", info.DownloadUrl);
+        Assert.EndsWith("/2.0.0/rain-explorer-2.0.0-linux-x64.sha256", info.ChecksumUrl);
+        // 2.0.1 is Windows-only, so a tarball install on 2.0.0 is up to date.
+        Assert.Null(UpdateService.PickUpdate(Releases, "2.0.0", includeBeta: true, InstallKind.UserInstall, "x64", "amd64"));
+    }
+
+    [Fact]
     public void InstallKindFollowsTheInstallLocation()
     {
         string appImage = Path.Combine(TestEnvironment.NewFolder("appimage"), "Rain.AppImage");
@@ -234,6 +247,15 @@ public sealed class ParityServicesTests
         Assert.Equal(InstallKind.AppImage, UpdateService.DetectInstallKind(appImage, "/tmp/.mount_x/usr/lib/rain-explorer/"));
         Assert.Equal(InstallKind.Deb, UpdateService.DetectInstallKind(null, "/opt/rain-explorer/"));
         Assert.Equal(InstallKind.Manual, UpdateService.DetectInstallKind(null, "/home/me/.local/share/rain-explorer/"));
+        Assert.Equal(InstallKind.UserInstall,
+            UpdateService.DetectInstallKind(null, "/home/me/.local/share/rain-explorer/", "/home/me/.local/share"));
+        Assert.Equal(InstallKind.UserInstall,
+            UpdateService.DetectInstallKind(null, "/data/xdg/rain-explorer", "/data/xdg/"));
+        // A build folder somewhere else (or a sibling with a similar name) stays manual.
+        Assert.Equal(InstallKind.Manual,
+            UpdateService.DetectInstallKind(null, "/home/me/.local/share/rain-explorer-old/", "/home/me/.local/share"));
+        Assert.Equal(InstallKind.Manual,
+            UpdateService.DetectInstallKind(null, "/home/me/dist/rain-explorer-2.0.0-linux-x64/app/", "/home/me/.local/share"));
         Assert.Equal(InstallKind.Manual, UpdateService.DetectInstallKind("/does/not/exist.AppImage", "/opt/rain-explorer-old/"));
     }
 }

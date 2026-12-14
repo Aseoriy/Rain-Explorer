@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -12,11 +14,19 @@ public enum InstallKind
 {
     /// <summary>An AppImage: the file is replaced in place and Rain restarts.</summary>
     AppImage,
-    /// <summary>The .deb in /opt/rain-explorer: the new package is handed to the system installer.</summary>
+    /// <summary>The .deb in /opt/rain-explorer: the new package is installed through polkit (pkexec apt-get).</summary>
     Deb,
-    /// <summary>Tarball install (~/.local) or a development run: the release page is opened.</summary>
+    /// <summary>
+    /// The tarball's install.sh install in ~/.local/share/rain-explorer: the new build is unpacked next to it,
+    /// swapped in once Rain has exited, and started again.
+    /// </summary>
+    UserInstall,
+    /// <summary>A development run or a copy somewhere else: the release page is opened.</summary>
     Manual,
 }
+
+/// <summary>A tarball update unpacked into a hidden folder next to the install, ready to be swapped in.</summary>
+public sealed record StagedUpdate(string StageDirectory, string ReleaseDirectory);
 
 /// <summary>Details of a release that's newer than the running build.</summary>
 public sealed record UpdateInfo(
@@ -64,13 +74,20 @@ public static class UpdateService
     }
 
     public static InstallKind CurrentInstallKind =>
-        DetectInstallKind(Environment.GetEnvironmentVariable("APPIMAGE"), AppContext.BaseDirectory);
+        DetectInstallKind(Environment.GetEnvironmentVariable("APPIMAGE"), AppContext.BaseDirectory, XdgDirs.DataHome);
 
-    internal static InstallKind DetectInstallKind(string? appImage, string baseDirectory)
+    /// <summary>Where install.sh puts Rain: $XDG_DATA_HOME/rain-explorer (~/.local/share/rain-explorer).</summary>
+    public static string UserInstallDirectory => Path.Combine(XdgDirs.DataHome, "rain-explorer");
+
+    internal static InstallKind DetectInstallKind(string? appImage, string baseDirectory, string? dataHome = null)
     {
         if (!string.IsNullOrWhiteSpace(appImage) && File.Exists(appImage)) return InstallKind.AppImage;
         string dir = baseDirectory.TrimEnd('/') + "/";
-        return dir.StartsWith("/opt/rain-explorer/", StringComparison.Ordinal) ? InstallKind.Deb : InstallKind.Manual;
+        if (dir.StartsWith("/opt/rain-explorer/", StringComparison.Ordinal)) return InstallKind.Deb;
+        if (!string.IsNullOrWhiteSpace(dataHome)
+            && string.Equals(dir, dataHome.TrimEnd('/') + "/rain-explorer/", StringComparison.Ordinal))
+            return InstallKind.UserInstall;
+        return InstallKind.Manual;
     }
 
     private static string ArchSuffix => RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "x64";
@@ -143,6 +160,7 @@ public static class UpdateService
         {
             InstallKind.AppImage => (appImage, appImageName, sums),
             InstallKind.Deb => (deb, debName, sums),
+            InstallKind.UserInstall => (tar, tarName, sums),
             // Manual installs just need to know a Linux build exists; the release page is opened.
             _ => (appImage ?? deb ?? tar, appImageName ?? debName ?? tarName, sums),
         };
@@ -255,6 +273,224 @@ public static class UpdateService
     {
         var start = new ProcessStartInfo(appImage) { UseShellExecute = false, WorkingDirectory = XdgDirs.Home };
         ProcessLauncher.StartDetached(start);
+    }
+
+    // ===================== tarball (install.sh) installs =====================
+
+    /// <summary>
+    /// Unpack a downloaded release tarball into a hidden folder inside <paramref name="dataHome"/> (the same
+    /// file system as the install, so the swap is a rename) and check it holds a Rain build. Returns the staged
+    /// update, or an error message. The tarball is deleted either way.
+    /// </summary>
+    public static async Task<(StagedUpdate? Staged, string? Error)> StageUserInstallAsync(
+        string tarball, string dataHome, CancellationToken ct = default)
+    {
+        string stage = Path.Combine(dataHome, $".rain-explorer-update-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(stage);
+            string extract = Path.Combine(stage, "release");
+            Directory.CreateDirectory(extract);
+            await using (var file = File.OpenRead(tarball))
+            await using (var gzip = new GZipStream(file, CompressionMode.Decompress))
+            {
+                // TarFile refuses entries and link targets that would land outside the destination.
+                await TarFile.ExtractToDirectoryAsync(gzip, extract, overwriteFiles: false, ct).ConfigureAwait(false);
+            }
+
+            // build.sh packs one folder: rain-explorer-<version>-linux-<arch>/{app/, packaging/, install.sh}.
+            string[] top = Directory.GetFileSystemEntries(extract);
+            if (top.Length != 1 || !Directory.Exists(top[0]) || new DirectoryInfo(top[0]).LinkTarget is not null)
+                return (Cleanup(stage), "The update package has an unexpected layout.");
+            string release = top[0];
+            string app = Path.Combine(release, "app");
+            string exe = Path.Combine(app, "RainExplorer");
+            if (!Directory.Exists(app) || new DirectoryInfo(app).LinkTarget is not null
+                || !File.Exists(exe) || new FileInfo(exe).LinkTarget is not null)
+                return (Cleanup(stage), "The update package doesn't contain Rain Explorer.");
+            File.SetUnixFileMode(exe, File.GetUnixFileMode(exe) | UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            return (new StagedUpdate(stage, release), null);
+        }
+        catch (OperationCanceledException)
+        {
+            Cleanup(stage);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (Cleanup(stage), $"Couldn't unpack the update: {ex.Message}");
+        }
+        finally
+        {
+            try { File.Delete(tarball); } catch { }
+        }
+
+        static StagedUpdate? Cleanup(string dir)
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Remove update folders left behind when Rain was killed between unpacking and restarting (or a swap was
+    /// interrupted). Only folders older than an hour, so an update that's finishing right now is left alone.
+    /// </summary>
+    public static void CleanupStaleUpdates(string dataHome)
+    {
+        try
+        {
+            if (!Directory.Exists(dataHome)) return;
+            DateTime cutoff = DateTime.UtcNow.AddHours(-1);
+            foreach (string pattern in new[] { ".rain-explorer-update-*", ".rain-explorer-old-*" })
+                foreach (string dir in Directory.EnumerateDirectories(dataHome, pattern))
+                {
+                    var info = new DirectoryInfo(dir);
+                    if (info.LinkTarget is null && info.LastWriteTimeUtc < cutoff)
+                        try { info.Delete(recursive: true); } catch { }
+                }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Start the detached helper that waits for process <paramref name="pid"/> (this Rain) to exit, swaps the
+    /// staged build into <paramref name="appDirectory"/>, refreshes the menu entry and icons the way install.sh
+    /// does, and starts Rain again. Called from the app's Exit handler, once shutting down can't be cancelled.
+    /// </summary>
+    public static void StartUserInstall(StagedUpdate staged, int pid, string appDirectory, string dataHome,
+        string binDirectory, string logFile, string? relaunch = null)
+    {
+        string script = Path.Combine(staged.StageDirectory, "finish-update.sh");
+        File.WriteAllText(script, FinishUpdateScript);
+        File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        try { Directory.CreateDirectory(Path.GetDirectoryName(logFile)!); } catch { }
+
+        // setsid puts the helper in its own session, so nothing that tears down Rain's session takes it along.
+        string? setsid = ProcessLauncher.FindExecutable("setsid");
+        var start = new ProcessStartInfo(setsid ?? "/bin/bash")
+        {
+            UseShellExecute = false,
+            WorkingDirectory = XdgDirs.Home,
+        };
+        if (setsid is not null) start.ArgumentList.Add("/bin/bash");
+        start.ArgumentList.Add(script);
+        foreach (string arg in new[]
+                 {
+                     pid.ToString(System.Globalization.CultureInfo.InvariantCulture), staged.StageDirectory,
+                     staged.ReleaseDirectory, appDirectory, dataHome, binDirectory, logFile,
+                     relaunch ?? Path.Combine(appDirectory, "RainExplorer"),
+                 })
+            start.ArgumentList.Add(arg);
+        ProcessLauncher.StartDetached(start);
+    }
+
+    /// <summary>
+    /// The swap, as a shell script so it runs after Rain's process (and every file it has open) is gone.
+    /// Mirrors packaging/install.sh; keep the menu entry and icon steps in sync with it.
+    /// </summary>
+    internal const string FinishUpdateScript = """
+        #!/bin/bash
+        # Written by Rain Explorer's updater: finish installing an update once Rain has exited.
+        set -u
+        pid="$1" stage="$2" release="$3" app_dir="$4" data="$5" bin_dir="$6" log="$7" relaunch="$8"
+        exec >>"$log" 2>&1 </dev/null
+        echo "== $(date '+%F %T') updating Rain Explorer in $app_dir"
+
+        start_rain() {
+            cd "$HOME" 2>/dev/null || cd /
+            if [[ -x "$relaunch" ]]; then setsid "$relaunch" >/dev/null 2>&1 & fi
+        }
+
+        # Wait up to a minute for Rain to close. If it's still open, leave everything as it was.
+        for _ in $(seq 600); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "Rain (pid $pid) didn't exit; update not installed."
+            rm -rf "$stage"; exit 1
+        fi
+
+        old="$data/.rain-explorer-old-$$"
+        if [[ -e "$app_dir" ]] && ! mv -T "$app_dir" "$old"; then
+            echo "Couldn't move the old build aside; update not installed."
+            rm -rf "$stage"; start_rain; exit 1
+        fi
+        if ! mv -T "$release/app" "$app_dir"; then
+            echo "Couldn't move the new build in; putting the old one back."
+            [[ -e "$old" ]] && mv -T "$old" "$app_dir"
+            rm -rf "$stage"; start_rain; exit 1
+        fi
+        chmod +x "$app_dir/RainExplorer"
+
+        # Same desktop integration as install.sh.
+        mkdir -p "$bin_dir" "$data/applications"
+        ln -sfn "$app_dir/RainExplorer" "$bin_dir/rain-explorer"
+        icon_root="$data/icons/hicolor"
+        for icon in "$release"/packaging/icons/rain-explorer-*.png; do
+            [[ -f "$icon" ]] || continue
+            size="$(basename "$icon" .png)"; size="${size##*-}"
+            mkdir -p "$icon_root/${size}x${size}/apps"
+            cp "$icon" "$icon_root/${size}x${size}/apps/rain-explorer.png"
+        done
+        if [[ -f "$release/packaging/rain-explorer.desktop" ]]; then
+            sed "s#^Exec=rain-explorer#Exec=$app_dir/RainExplorer#" "$release/packaging/rain-explorer.desktop" \
+                > "$data/applications/rain-explorer.desktop"
+        fi
+        command -v update-desktop-database >/dev/null && update-desktop-database "$data/applications" 2>/dev/null
+        command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$icon_root" 2>/dev/null
+        command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1
+
+        rm -rf "$old" "$stage"
+        echo "Installed. Starting Rain."
+        start_rain
+        exit 0
+        """;
+
+    // ===================== .deb installs =====================
+
+    /// <summary>
+    /// Install a downloaded .deb with <c>pkexec apt-get install</c>; the desktop's polkit agent asks for the
+    /// password. Returns (true, null) on success, (false, null) when there's no pkexec/apt-get or the user
+    /// closed the password prompt (the caller falls back to the software installer), or (false, error).
+    /// </summary>
+    public static async Task<(bool Installed, string? Error)> InstallDebAsync(string debPath, CancellationToken ct = default)
+    {
+        string? pkexec = ProcessLauncher.FindExecutable("pkexec");
+        string? apt = ProcessLauncher.FindExecutable("apt-get");
+        if (pkexec is null || apt is null || !Path.IsPathFullyQualified(debPath)) return (false, null);
+
+        var start = new ProcessStartInfo(pkexec)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = Path.GetDirectoryName(debPath) ?? "/",
+        };
+        foreach (string arg in new[] { apt, "install", "-y", debPath })
+            start.ArgumentList.Add(arg);
+        start.Environment["DEBIAN_FRONTEND"] = "noninteractive";
+        try
+        {
+            using var process = Process.Start(start);
+            if (process is null) return (false, null);
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            Task<string> stderr = process.StandardError.ReadToEndAsync(CancellationToken.None);
+            // Not cancellable once started: stopping apt halfway would leave dpkg locked or half-configured.
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            await Task.WhenAll(stdout, stderr).ConfigureAwait(false);
+            // 126: the password prompt was dismissed. 127: no polkit agent could ask.
+            if (process.ExitCode is 126 or 127) return (false, null);
+            if (process.ExitCode == 0) return (true, null);
+            string detail = LastLine(stderr.Result) ?? LastLine(stdout.Result) ?? $"exit code {process.ExitCode}";
+            return (false, detail);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+
+        static string? LastLine(string text) =>
+            text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .LastOrDefault(l => !l.StartsWith("W:", StringComparison.Ordinal) && !l.StartsWith("N:", StringComparison.Ordinal));
     }
 
     public static void OpenUrl(string url)
